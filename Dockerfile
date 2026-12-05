@@ -32,5 +32,9 @@ ENV PRINTER_SQLITE_DB_PATH=/data/printers.sqlite3
 # Expose the port the app will run on
 EXPOSE 9191
 
+# Report unhealthy when /health stops answering (the slim image has no curl).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9191/health', timeout=3)"
+
 # Default command: run Uvicorn
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9191"]
