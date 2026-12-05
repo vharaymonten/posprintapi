@@ -1,9 +1,13 @@
-"""Per-printer job dispatch.
+"""Per-device job dispatch.
 
 An ESC/POS printer on port 9100 accepts one TCP connection at a time, so jobs
 destined for a single printer must be delivered strictly one after another.
 Concurrency is therefore *across* printers, never within one: each printer gets
 its own bounded queue and exactly one worker task draining it.
+
+The queue key must identify the physical device (``host:port``), not a printer
+entry: several printer codes can share one device, and keying by code would give
+each alias its own worker and open parallel connections to the same printer.
 
 That single worker is what makes delivery safe. The sliding-window limiter on
 top of it paces the worker so a burst cannot outrun the paper feed, and the

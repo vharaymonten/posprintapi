@@ -4,6 +4,7 @@ import uuid
 import base64
 import json
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -39,6 +40,24 @@ _INVERT_BYTE = bytes(255 - i for i in range(256))
 # Printer delivery retry policy (tunable via PRINTER_* env vars)
 PRINT_MAX_ATTEMPTS = settings.print_max_attempts
 PRINT_RETRY_DELAY_SECONDS = settings.print_retry_delay_seconds
+
+
+@dataclass
+class PreparedBatchJob:
+    """One batch job after rendering: ready to deliver, or a preview."""
+
+    index: int
+    ref: Optional[str]
+    job_id: str
+    template_name: str
+    printer: Optional[Printer]
+    #: Framed ESC/POS bytes for every ticket, concatenated. None for a preview.
+    buffer: Optional[bytes]
+    #: Rendered text of every ticket. Only set when no printer was requested.
+    preview: Optional[str]
+    ticket_count: int
+    #: Original ticket metadata, kept only for the failure log.
+    tickets: list = field(default_factory=list)
 
 
 class PrintInputError(Exception):
@@ -376,6 +395,27 @@ class PrintService:
         out.extend(rendered[pos:].encode("utf-8", errors="ignore"))
         return bytes(out)
 
+    @staticmethod
+    def device_key(printer: Printer) -> str:
+        """Identity of the *physical* device behind a printer entry.
+
+        Several printer codes can point at one device (``printers.yaml`` maps
+        COLD_KITCHEN, KITCHEN_1 and KITCHEN_CHECKER to the same host). A printer
+        takes one TCP connection at a time, so queueing and pacing must be
+        keyed by this, never by the printer id or code.
+        """
+        return f"{printer.host.strip().lower()}:{printer.port}"
+
+    @staticmethod
+    def frame_ticket(content: bytes) -> bytes:
+        """Wrap one rendered ticket as a complete print job.
+
+        Initialize the printer, left-align, feed three lines and cut. A batch is
+        the concatenation of these frames, so one slip comes out per ticket,
+        exactly as if each had been sent on its own connection.
+        """
+        return INIT + LEFT + content + b"\n\n\n" + CUT
+
     def send_to_printer(
         self,
         printer: Printer,
@@ -390,9 +430,28 @@ class PrintService:
         The content is treated as plain text (already formatted by Jinja2),
         wrapped with printer INIT and CUT commands.
         """
-        # Initialize printer and set to left alignment by default
-        buffer = INIT + LEFT + content + b"\n\n\n" + CUT
+        return self.send_buffer(
+            printer,
+            self.frame_ticket(content),
+            job_id=job_id,
+            template_name=template_name,
+            metadata=metadata,
+        )
 
+    def send_buffer(
+        self,
+        printer: Printer,
+        buffer: bytes,
+        *,
+        job_id: Optional[str] = None,
+        template_name: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> bool:
+        """Deliver an already framed ESC/POS buffer over one TCP connection.
+
+        The buffer may hold several framed tickets (see :meth:`frame_ticket`);
+        they all travel on a single connection with the same retry policy.
+        """
         for attempt in range(1, PRINT_MAX_ATTEMPTS + 1):
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -508,6 +567,88 @@ class PrintService:
             raise PrintInputError(str(e))
 
         return job_id, printer, rendered_bytes, None
+
+    def prepare_batch(self, jobs: list) -> list["PreparedBatchJob"]:
+        """Render and validate every job of a batch without touching the network.
+
+        All-or-nothing: if any ticket cannot be rendered or any printer is
+        unknown, :class:`PrintInputError` is raised (HTTP 400) and *nothing* has
+        been sent, so the caller can fix the request and resend it whole.
+
+        Each job is one template for one printer with many tickets. The tickets
+        are rendered one by one with Jinja2 and their ESC/POS frames are joined
+        into a single buffer, so the job is one delivery instead of N.
+        """
+        printers: dict[tuple[Optional[str], Optional[str]], Printer] = {}
+        prepared: list[PreparedBatchJob] = []
+
+        for index, job in enumerate(jobs):
+            where = f"jobs[{index}] ({job.template_name})"
+            job_id = str(uuid.uuid4())
+
+            printer: Optional[Printer] = None
+            if job.printer_code or job.printer_id:
+                cache_key = (job.printer_code, job.printer_id)
+                printer = printers.get(cache_key)
+                if printer is None:
+                    if job.printer_code:
+                        printer = printer_service.get_by_code(
+                            job.printer_code, check_availability=False
+                        )
+                        missing = f"Printer not found with code: {job.printer_code}"
+                    else:
+                        printer = printer_service.get(job.printer_id, check_availability=False)
+                        missing = f"Printer not found: {job.printer_id}"
+                    if printer is None:
+                        log_print_failure(
+                            "printer_not_found",
+                            "input_error",
+                            job_id=job_id,
+                            template_name=job.template_name,
+                            printer_code=job.printer_code,
+                            printer_id=job.printer_id,
+                            error=missing,
+                        )
+                        raise PrintInputError(f"{where}: {missing}")
+                    printers[cache_key] = printer
+
+            frames: list[bytes] = []
+            previews: list[str] = []
+            for ticket_index, metadata in enumerate(job.tickets):
+                try:
+                    rendered = self.render_template(job.template_name, metadata)
+                    if printer is None:
+                        previews.append(rendered)
+                    else:
+                        frames.append(self.frame_ticket(self._rendered_to_bytes(rendered)))
+                except ValueError as e:
+                    log_print_failure(
+                        "render_failed",
+                        "input_error",
+                        job_id=job_id,
+                        template_name=job.template_name,
+                        printer=printer,
+                        metadata=metadata,
+                        exc=e,
+                        ticket_index=ticket_index,
+                    )
+                    raise PrintInputError(f"{where} ticket {ticket_index}: {e}")
+
+            prepared.append(
+                PreparedBatchJob(
+                    index=index,
+                    ref=job.ref,
+                    job_id=job_id,
+                    template_name=job.template_name,
+                    printer=printer,
+                    buffer=b"".join(frames) if printer is not None else None,
+                    preview="\n\n".join(previews) if printer is None else None,
+                    ticket_count=len(job.tickets),
+                    tickets=list(job.tickets),
+                )
+            )
+
+        return prepared
 
     def initiate_print(
         self,

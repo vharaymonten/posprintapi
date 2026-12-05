@@ -760,6 +760,98 @@ Notes:
 
 ---
 
+## Batch Printing (`/api/v1/initiate-print-batch`)
+
+Use this instead of one `initiate-print` call per slip. A kitchen order that used
+to cost one request per bar item, one per hot item, one per cold item plus the
+checkers now costs **one request**, and one TCP connection per physical printer.
+
+`POST /api/v1/initiate-print-batch`
+
+```json
+{
+  "jobs": [
+    {
+      "template_name": "kitchen.txt",
+      "printer_code": "HOT_KITCHEN",
+      "ref": "hot",
+      "tickets": [
+        { "order_no": "SO-1", "table_no": "7", "customer_name": "Budi",
+          "items": [{ "name": "Nasi Goreng", "qty": 2 }] },
+        { "order_no": "SO-1", "table_no": "7", "customer_name": "Budi",
+          "items": [{ "name": "Sate Ayam", "qty": 1 }] }
+      ]
+    },
+    {
+      "template_name": "bar.txt",
+      "printer_code": "BAR",
+      "ref": "bar",
+      "tickets": [ { "order_no": "SO-1", "table_no": "7", "customer_name": "Budi",
+                     "items": [{ "name": "Es Teh", "qty": 2 }] } ]
+    }
+  ]
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `jobs` | array (1-20) | Yes | One entry per template + printer |
+| `jobs[].template_name` | string | Yes | Template file name, e.g. `kitchen.txt` |
+| `jobs[].tickets` | array (1-100) | Yes | One metadata object per slip. Same fields as the template's single-print contract |
+| `jobs[].printer_code` / `printer_id` | string | No | Target printer. If both are omitted the job is rendered as a preview and nothing is sent |
+| `jobs[].ref` | string | No | Your label for the job, echoed back in `results[].ref` |
+
+### How it is processed
+
+1. **Validate whole, print nothing on error.** Every ticket of every job is rendered
+   with Jinja2 first. A bad template, a bad ticket or an unknown printer answers
+   `400` (the message names `jobs[i]` and the ticket) and **nothing is sent**.
+2. **Combine.** The rendered tickets of a job are joined into one buffer. Each ticket
+   keeps its own init, feed and cut, so **one slip still comes out per ticket**. The
+   bytes are identical to sending the tickets one by one.
+3. **One delivery per physical device.** Jobs that resolve to the same `host:port`
+   (for example `COLD_KITCHEN` and `KITCHEN_CHECKER`) are joined again, in request
+   order, and sent on a single connection. Different devices print in parallel.
+
+### Response
+
+Always the same body; the HTTP status summarises it.
+
+```json
+{
+  "success": false,
+  "message": "1 of 2 jobs failed to print.",
+  "results": [
+    { "index": 0, "ref": "hot", "job_id": "uuid", "template_name": "kitchen.txt",
+      "tickets": 2, "printer_id": "uuid", "printer_code": "HOT_KITCHEN",
+      "status": "printed", "message": "", "html_preview": null },
+    { "index": 1, "ref": "bar", "job_id": "uuid", "template_name": "bar.txt",
+      "tickets": 1, "printer_id": "uuid", "printer_code": "BAR",
+      "status": "failed", "message": "Failed to send data to printer.", "html_preview": null }
+  ]
+}
+```
+
+| `results[].status` | Meaning | Caller should |
+|--------------------|---------|---------------|
+| `printed` | The printer accepted every ticket of the job | Nothing |
+| `not_printed` | Dropped from a full or slow queue. **Guaranteed not printed** | Retry just this job (safe, no duplicate) |
+| `failed` | The printer rejected the job or was unreachable. Some slips may have printed | Alert staff. Do not blindly retry |
+| `preview` | No printer was requested; nothing was sent | Nothing |
+
+| HTTP | When |
+|------|------|
+| `200` | Every job is `printed` (or `preview`) |
+| `400` | Validation failed; nothing was sent. Body is `{"detail": "..."}` |
+| `422` | Body shape or size limit violated (0 jobs, over 20 jobs, over 100 tickets) |
+| `500` | At least one job is `failed` |
+| `503` | No job failed, but some are `not_printed`. Retry those after `Retry-After` |
+
+A `failed` job outranks a `not_printed` one, so a `500` can still contain
+`not_printed` jobs: read `results[].status` to decide what to resend.
+
+---
+
 ## Response Format
 
 ### Success Response
@@ -817,19 +909,24 @@ answers `200` or `500` rather than `503`.
 ## Print Dispatch and Rate Limiting
 
 A thermal printer accepts **one TCP connection at a time** and needs roughly
-0.5-1s per receipt. The API therefore gives each printer its own bounded queue
-and a single worker that delivers jobs one after another. Different printers
-drain in parallel, so total throughput scales with the number of printers, not
-with request concurrency against one of them.
+0.5-1s per receipt. The API therefore gives each **physical printer** its own
+bounded queue and a single worker that delivers jobs one after another. Different
+printers drain in parallel, so total throughput scales with the number of
+printers, not with request concurrency against one of them.
+
+The queue is keyed by the device address (`host:port`), **not** by printer code
+or id. Several codes can share one device (for example `COLD_KITCHEN`,
+`KITCHEN_1` and `KITCHEN_CHECKER` all print on `192.168.3.164`); they share one
+queue, so two codes never open parallel connections to the same printer.
 
 A sliding-window limiter paces each worker. The window is a true sliding window
 (trailing timestamps, monotonic clock), so it cannot pass 2x the limit across a
 boundary the way a fixed window can.
 
-`GET /api/v1/print-queue` reports the current backlog per printer id:
+`GET /api/v1/print-queue` reports the current backlog per device (`host:port`):
 
 ```json
-{ "printer-uuid": { "queued": 3, "max_depth": 20 } }
+{ "192.168.3.164:9100": { "queued": 3, "max_depth": 20 } }
 ```
 
 ### Tuning
@@ -859,6 +956,7 @@ returns the 503 in milliseconds instead of after the full timeout.
 - **Rupiah Formatting**: All price fields should be pre-formatted as strings with "Rp" prefix and thousand separators (e.g., "Rp 1.250.000")
 - **Dates/Times**: If `date`/`time` are not provided, they are auto-generated in Jakarta time (UTC+7)
 - **Printer Selection**: Use either `printer_code` (configured in YAML) or `printer_id` (from API). If both omitted, returns preview only
+- **Prefer the batch endpoint** when one user action prints several slips (an order, a table move). See [Batch Printing](#batch-printing-apiv1initiate-print-batch)
 - **Template Extensions**: Always include `.txt` extension in `template_name` (e.g., "receipt.txt", not "receipt")
 - **Line Width**: Templates are formatted for 40-column thermal printers
 - **Text Formatting**:
