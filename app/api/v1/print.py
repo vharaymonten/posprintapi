@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.core.config import settings
 from app.core.print_log import log_print_failure
 from app.core.print_queue import PrintJob, QueueFullError, get_dispatcher
+from app.core.print_retry import FAILED, NOT_PRINTED, PRINTED, get_scheduler
 from app.schemas.print_job import (
     BatchJobResult,
     BatchPrintRequest,
@@ -27,9 +28,7 @@ from app.services.print_service import (
 
 router = APIRouter()
 
-PRINTED = "printed"
-NOT_PRINTED = "not_printed"
-FAILED = "failed"
+RETRYING = "retrying"
 
 
 async def _await_delivery(job: PrintJob, label: str) -> Tuple[str, str]:
@@ -145,6 +144,77 @@ async def initiate_print(body: InitiatePrintRequest) -> InitiatePrintResponse:
     )
 
 
+def _jobs_metadata(members: List[PreparedBatchJob]) -> dict:
+    return {
+        "jobs": [
+            {
+                "job_id": m.job_id,
+                "ref": m.ref,
+                "template_name": m.template_name,
+                "printer_code": m.printer.printer_code,
+                "tickets": m.tickets,
+            }
+            for m in members
+        ]
+    }
+
+
+def _build_delivery(device: str, members: List[PreparedBatchJob]) -> PrintJob:
+    """One delivery for every job that lands on *device*, joined in request order."""
+    printer = members[0].printer
+    delivery_id = str(uuid.uuid4())
+    return PrintJob(
+        job_id=delivery_id,
+        printer_key=device,
+        send=functools.partial(
+            print_service.send_buffer,
+            printer,
+            b"".join(m.buffer for m in members),
+            job_id=delivery_id,
+            template_name=",".join(sorted({m.template_name for m in members})),
+            metadata=_jobs_metadata(members),
+        ),
+    )
+
+
+def _soft_retry(device: str, members: List[PreparedBatchJob], reason: str) -> Tuple[str, str]:
+    """Hand jobs that never reached the printer to the background retry.
+
+    Returns ``(retrying, note)`` when the API took them over, or
+    ``(not_printed, reason)`` when it could not (retry off, or too many
+    waiting) so the caller keeps its own retry loop.
+    """
+    printer = members[0].printer
+
+    async def attempt() -> Tuple[str, str]:
+        delivery = _build_delivery(device, members)
+        try:
+            await get_dispatcher().submit(delivery)
+        except QueueFullError as e:
+            return NOT_PRINTED, str(e)
+        return await _await_delivery(delivery, printer.name)
+
+    def give_up(event: str, detail: str) -> None:
+        log_print_failure(
+            event,
+            "printer_failure",
+            job_id=members[0].job_id,
+            template_name=",".join(sorted({m.template_name for m in members})),
+            printer=printer,
+            error=detail,
+            metadata=_jobs_metadata(members),
+            batch_job_ids=[m.job_id for m in members],
+        )
+
+    delays = get_scheduler().try_schedule(attempt, give_up, label=f"{device}:{members[0].job_id}")
+    if delays is None:
+        return NOT_PRINTED, reason
+    return RETRYING, (
+        f"Printer {printer.name} is busy; the job did not print yet and will be retried "
+        f"automatically up to {len(delays)} times over about {sum(delays):g}s. Do not resend it."
+    )
+
+
 @router.post("/initiate-print-batch", response_model=BatchPrintResponse)
 async def initiate_print_batch(body: BatchPrintRequest):
     """
@@ -160,11 +230,21 @@ async def initiate_print_batch(body: BatchPrintRequest):
     The request is validated whole before anything is sent: a bad template or
     unknown printer answers 400 and nothing prints.
 
-    Delivery is reported per job in ``results[].status`` (printed, not_printed,
-    failed, preview). The HTTP status is 200 when every job printed, 500 when any
-    job failed (slips may be partial; do not blindly retry), and otherwise 503
-    with Retry-After when the only problem is jobs that were dropped from a full
-    or slow queue. Those are guaranteed unprinted, so retry just those.
+    Delivery is reported per job in ``results[].status``:
+
+    * ``printed``     - the printer accepted every ticket.
+    * ``retrying``    - dropped before reaching the printer (backlog full, or it
+      waited too long); the API is resending it in the background. The caller
+      must not resend it.
+    * ``not_printed`` - dropped and the API could not take it over; guaranteed
+      unprinted, so the caller may retry just those.
+    * ``failed``      - the printer rejected or lost the job; slips may be
+      partial, so it is never resent automatically.
+    * ``preview``     - no printer was requested.
+
+    HTTP status: 200 when every job printed, 500 when any job failed, 503 with
+    Retry-After when jobs are ``not_printed``, and 202 when the only open items
+    are ``retrying``.
     """
     try:
         prepared: List[PreparedBatchJob] = await anyio.to_thread.run_sync(
@@ -198,72 +278,62 @@ async def initiate_print_batch(body: BatchPrintRequest):
         groups.setdefault(print_service.device_key(job.printer), []).append(job)
 
     dispatcher = get_dispatcher()
-    queued: List[Tuple[PrintJob, List[PreparedBatchJob]]] = []
+    queued: List[Tuple[PrintJob, str, List[PreparedBatchJob]]] = []
+    dropped: List[Tuple[str, List[PreparedBatchJob], str]] = []
     for device, members in groups.items():
-        printer = members[0].printer
-        delivery_id = str(uuid.uuid4())
-        delivery = PrintJob(
-            job_id=delivery_id,
-            printer_key=device,
-            send=functools.partial(
-                print_service.send_buffer,
-                printer,
-                b"".join(m.buffer for m in members),
-                job_id=delivery_id,
-                template_name=",".join(sorted({m.template_name for m in members})),
-                metadata={
-                    "jobs": [
-                        {
-                            "job_id": m.job_id,
-                            "ref": m.ref,
-                            "template_name": m.template_name,
-                            "printer_code": m.printer.printer_code,
-                            "tickets": m.tickets,
-                        }
-                        for m in members
-                    ]
-                },
-            ),
-        )
+        delivery = _build_delivery(device, members)
         try:
             await dispatcher.submit(delivery)
         except QueueFullError as e:
             log_print_failure(
                 "queue_full",
                 "printer_failure",
-                job_id=delivery_id,
-                printer=printer,
+                job_id=delivery.job_id,
+                printer=members[0].printer,
                 error=str(e),
                 batch_job_ids=[m.job_id for m in members],
             )
-            for m in members:
-                results[m.index] = result_for(m, NOT_PRINTED, str(e))
+            dropped.append((device, members, str(e)))
             continue
-        queued.append((delivery, members))
+        queued.append((delivery, device, members))
 
     # All devices drain in parallel, so the waits overlap too.
     outcomes = await asyncio.gather(
-        *(_await_delivery(delivery, members[0].printer.name) for delivery, members in queued)
+        *(_await_delivery(delivery, members[0].printer.name) for delivery, _, members in queued)
     )
-    for (delivery, members), (state, message) in zip(queued, outcomes):
+    for (delivery, device, members), (state, message) in zip(queued, outcomes):
+        if state == NOT_PRINTED:
+            dropped.append((device, members, message))
+            continue
         for m in members:
             results[m.index] = result_for(m, state, message)
 
+    # Dropped jobs never reached a printer, so the API can safely resend them.
+    for device, members, reason in dropped:
+        status, note = _soft_retry(device, members, reason)
+        for m in members:
+            results[m.index] = result_for(m, status, note)
+
     ordered = [results[i] for i in sorted(results)]
     failed = [r for r in ordered if r.status == FAILED]
-    dropped = [r for r in ordered if r.status == NOT_PRINTED]
+    not_printed = [r for r in ordered if r.status == NOT_PRINTED]
+    retrying = [r for r in ordered if r.status == RETRYING]
 
     if failed:
         summary = f"{len(failed)} of {len(ordered)} jobs failed to print."
         status_code, headers = 500, None
-    elif dropped:
-        summary = f"{len(dropped)} of {len(ordered)} jobs were not printed; retry those."
+    elif not_printed:
+        summary = f"{len(not_printed)} of {len(ordered)} jobs were not printed; retry those."
         status_code, headers = 503, {"Retry-After": "1"}
+    elif retrying:
+        summary = f"{len(retrying)} of {len(ordered)} jobs are being retried automatically."
+        status_code, headers = 202, None
     else:
         summary = "All jobs sent to printers."
         status_code, headers = 200, None
 
-    payload = BatchPrintResponse(success=status_code == 200, message=summary, results=ordered)
+    # 202 means the API has taken responsibility for the open jobs.
+    payload = BatchPrintResponse(success=status_code in (200, 202), message=summary, results=ordered)
     if status_code == 200:
         return payload
     return JSONResponse(status_code=status_code, content=jsonable_encoder(payload), headers=headers)

@@ -835,7 +835,8 @@ Always the same body; the HTTP status summarises it.
 | `results[].status` | Meaning | Caller should |
 |--------------------|---------|---------------|
 | `printed` | The printer accepted every ticket of the job | Nothing |
-| `not_printed` | Dropped from a full or slow queue. **Guaranteed not printed** | Retry just this job (safe, no duplicate) |
+| `retrying` | Dropped before reaching the printer (backlog full, or it waited too long). The API is resending it in the background. **Not printed yet** | Nothing. **Do not resend it**, or it prints twice |
+| `not_printed` | Dropped and the API could not take it over (soft retry off, or too many waiting). **Guaranteed not printed** | Retry just this job (safe, no duplicate) |
 | `failed` | The printer rejected the job or was unreachable. Some slips may have printed | Alert staff. Do not blindly retry |
 | `preview` | No printer was requested; nothing was sent | Nothing |
 
@@ -844,11 +845,35 @@ Always the same body; the HTTP status summarises it.
 | `200` | Every job is `printed` (or `preview`) |
 | `400` | Validation failed; nothing was sent. Body is `{"detail": "..."}` |
 | `422` | Body shape or size limit violated (0 jobs, over 20 jobs, over 100 tickets) |
+| `202` | No job failed or is `not_printed`, but some are `retrying`. The API owns them now; `success` is `true` |
 | `500` | At least one job is `failed` |
 | `503` | No job failed, but some are `not_printed`. Retry those after `Retry-After` |
 
-A `failed` job outranks a `not_printed` one, so a `500` can still contain
-`not_printed` jobs: read `results[].status` to decide what to resend.
+Precedence is `failed` (500), then `not_printed` (503), then `retrying` (202), so
+a `500` or `503` can still contain `retrying` jobs: read `results[].status` to
+decide what to resend, and leave `retrying` jobs alone.
+
+### Soft retry
+
+Jobs that were dropped **before reaching the printer** are resent by the API
+instead of being bounced back to the caller. Because they never reached the
+wire, resending cannot duplicate a slip. A job that started sending and failed
+may be a partial slip, so it is reported as `failed` once and **never resent**.
+
+- Retries run in the background with growing delays (`PRINTER_PRINT_SOFT_RETRY_DELAYS`,
+  default `5,15,45` seconds, so up to 3 retries over about a minute).
+- A job still unprinted after the last retry is written to the failure log as
+  `soft_retry_exhausted`. A retry that started sending and failed is logged as
+  `soft_retry_failed` and not resent. Jobs still waiting when the service stops
+  are logged as `soft_retry_cancelled`.
+- Retries are held in memory, so a restart loses the ones still waiting.
+- At most `PRINTER_PRINT_SOFT_RETRY_MAX_PENDING` jobs wait at once (default 50).
+  Past that the job is `not_printed` and the caller keeps its own retry.
+- A retried job prints after anything queued in the meantime, so it can come
+  out of order.
+- `PRINTER_PRINT_SOFT_RETRY_ENABLED=false` (or an empty delay list) turns it
+  off and restores the plain `not_printed` / `503` behaviour.
+- Applies to `/initiate-print-batch` only. `/initiate-print` is unchanged.
 
 ---
 

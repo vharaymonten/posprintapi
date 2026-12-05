@@ -60,6 +60,15 @@ class Settings(BaseSettings):
     print_send_timeout_seconds: float = 5.0
     print_retry_delay_seconds: float = 0.5
     print_max_attempts: int = 2
+    # Soft retry: batch jobs dropped before reaching a printer (backlog full, or
+    # waited too long behind slower work) are resent in the background and the
+    # caller gets "retrying" at once. Delays are seconds before each retry, so
+    # "5,15,45" is three retries over about a minute. Empty turns it off.
+    # Jobs that started sending are never retried: the slip may be partial.
+    print_soft_retry_enabled: bool = True
+    print_soft_retry_delays: str = "5,15,45"
+    # Most jobs held for retry at once; past this the caller gets not_printed.
+    print_soft_retry_max_pending: int = 50
 
     # CORS Configuration - Configure in code, not via environment variables
     cors_origins: List[str] = ["*"]  # Allow all origins by default

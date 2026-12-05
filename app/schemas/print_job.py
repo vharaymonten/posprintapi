@@ -51,9 +51,11 @@ class BatchJobResult(BaseModel):
     printer_code: Optional[str] = None
     #: printed      - the printer accepted every ticket of the job
     #: not_printed  - guaranteed NOT printed (dropped from the queue); safe to retry
+    #: retrying     - dropped before reaching the printer; the API is resending it
+    #:                in the background. Do not resend it yourself.
     #: failed       - the printer rejected or lost the job; slips may be partial
     #: preview      - no printer was requested; nothing was sent
-    status: Literal["printed", "not_printed", "failed", "preview"]
+    status: Literal["printed", "retrying", "not_printed", "failed", "preview"]
     message: str = ""
     html_preview: Optional[str] = None
 

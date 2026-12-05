@@ -185,7 +185,10 @@ def test_one_dead_printer_fails_its_jobs_but_not_the_others(make_printer, regist
 
 def test_full_queue_marks_jobs_not_printed_with_503_and_retry_after(make_printer, register, monkeypatch):
     from app.core import print_queue
+    from app.core.config import settings
     from app.core.print_queue import QueueFullError
+
+    monkeypatch.setattr(settings, "print_soft_retry_enabled", False)  # old contract: caller retries
 
     hot = make_printer()
     register("HOT_KITCHEN", hot.port)
@@ -210,6 +213,7 @@ def test_job_stuck_behind_a_slow_one_is_dropped_unprinted(make_printer, register
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "print_wait_timeout_seconds", 0.3)
+    monkeypatch.setattr(settings, "print_soft_retry_enabled", False)  # old contract: caller retries
     send_timeline.delay = 1.0
     slow = make_printer()
     register("HOT_KITCHEN", slow.port)
